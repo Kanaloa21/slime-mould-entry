@@ -1,8 +1,8 @@
 """Shortest railway that still passes 3 targets set from the population map.  python entry.py city.json network.json
 
 Simulated annealing directly on the network: nodes slide, tracks appear, vanish, rewire and merge. The cost is
-km of track plus a price for falling short of the targets (people near, detour, cut off), measured over ALL peaks.
-The targets are set so that a real railway is beaten as often as is worth the track, judged on 47 cities on 6 continents.
+km of track plus a price for falling short of the targets (people near, detour, cut off). Peaks weigh in by the odds
+that they are counted. The targets come from the map alone, by rules set on 51 cities on 6 continents.
 Six independent seeds run on 2 processors and the shortest valid network wins. Work is counted in steps, never in
 seconds, so the same city always gives the same answer.
 """
@@ -14,8 +14,6 @@ from scipy.spatial import Delaunay, cKDTree
 from scipy.spatial.distance import cdist
 
 # Targets. The real railway is unknown at run time, so these must beat a good real railway with a margin.
-DETOUR, CORE_DETOUR = 1.385, 1.40  # over all peaks, and over the CORE most crowded ones
-CORE = 25
 REACH = 0.997                    # km; safe under the scorer's 1.0 (0.05 km sampling -> 0.9973 <= 1.0)
 SEEDS = (1, 2, 3, 4, 5, 6)       # shared out over 2 processors
 CHUNKS, CHUNK = 130, 20_000      # annealing steps = CHUNKS * CHUNK, for every seed
@@ -25,19 +23,33 @@ CAP, MD, HALF, G = 1200, 8, 30.0, 62
 MIX = np.array([.34, .08, .08, .08, .05, .07, .03, .07, .05, .05, .03, .03, .04])
 
 
-def near_target(people):
-    """Share of people to bring within reach of track. Dense cities have the railways that are hardest to beat, so aim
-    higher the more people live in crowded neighbourhoods (over 6,000 per square km within 2 km of home)."""
-    X = np.array(people, float); P = X[:, :2]
-    around = np.array([X[q, 2].sum() for q in cKDTree(P).query_ball_point(P, 2.0)]) / (4 * math.pi)
-    return min(0.825, 0.565 + 0.41 * float(X[around >= 6000, 2].sum() / X[:, 2].sum()))
+def latitude(people):
+    """Degrees from the equator: the map's cells are 1/120 degree wide, so they get narrower towards the poles."""
+    X = np.array(people, float); row = np.round(X[:, 1], 2); q = np.lexsort((X[:, 0], row))
+    gap = np.diff(X[q, 0])[np.diff(row[q]) == 0]
+    return math.degrees(math.acos(min(1.0, float(np.median(gap)) * 120 / 111.19))) if len(gap) else 40.0
 
 
-def cut_target(people):
-    """Share of track where one break may strand a peak. The railways of bigger cities are better meshed, so those get
-    next to nothing: about 3% at 3 million people, 1% at 6 million, 0.1% at 11 million."""
-    millions = sum(p[2] for p in people) / 1e6
-    return max(0.0, min(0.25, 0.13 - 0.112 * (math.log(millions) - 1.573))) ** 2
+def counted(people, peaks):
+    """Odds that a real station lies within 2 km of a peak: better near the centre, in a crowd, and far from the equator."""
+    X, F = np.array(people, float), np.array(peaks, float)
+    crowd = np.array([X[q, 2].sum() for q in cKDTree(X[:, :2]).query_ball_point(F, 3.0)])
+    z = -10.64 - .0197 * np.hypot(F[:, 0], F[:, 1]) + .8368 * np.log(np.maximum(crowd, 1.0)) + .0625 * latitude(people)
+    return np.clip(1 / (1 + np.exp(-z)), .05, .98)
+
+
+def targets(people):
+    """What to aim for on the 3 tests, from the map alone. Returns the share of people near track, the detour over all
+    peaks, the detour weighted by the odds that a peak is counted, and the expected share of weak track.
+    Dense cities have the railways that are hardest to beat on people, up to a limit that is a little higher away from the
+    equator. Bigger cities, and those further from the equator, have railways with fewer weak spots."""
+    X = np.array(people, float); P, w = X[:, :2], X[:, 2]; size, lat = math.log(w.sum() / 1e6), latitude(people)
+    around = np.array([w[q].sum() for q in cKDTree(P).query_ball_point(P, 2.0)]) / (4 * math.pi)
+    dense = float(w[around >= 6000].sum() / w.sum())                # over 6,000 per square km within 2 km of home
+    near = min(.565 + .41 * dense, .6875 + .0025 * lat)
+    detour = min(1.385, max(1.34, 1.439 - .03 * size))
+    weak = min(.32, max(0.0, .745 - .121 * size - .0091 * lat)) ** 2
+    return near, detour + .03, detour, weak
 
 
 @njit
@@ -189,12 +201,13 @@ def shape(net, k, W):
 
 
 @njit
-def stranded(k, H, W, B):
-    """Km of core track where one break strands a peak."""
+def stranded(k, H, W, B, lone):
+    """Expected km of track where one break strands a counted peak. lone[i] = log(chance that peak i is not counted)."""
     core, hid, hub, ptr, to, km, left, st = W
-    disc, low, it, par, below, skipped, pk = B
+    disc, low, it, par, below, skipped, pk, none = B; every = 0.0
     for h in range(H):
-        disc[h] = -1; it[h] = ptr[h]; par[h] = -1; skipped[h] = 0; below[h] = 0
+        disc[h] = -1; it[h] = ptr[h]; par[h] = -1; skipped[h] = 0; below[h] = 0; none[h] = lone[h] if h < k else 0.0
+        every += none[h]
     disc[0] = 0; low[0] = 0; clock = 1; st[0] = 0; top = 1; below[0] = 1; lost = 0.0       # hub 0 is peak 0
     while top:
         v = st[top - 1]
@@ -212,14 +225,15 @@ def stranded(k, H, W, B):
             top -= 1; p = par[v]
             if p >= 0:
                 low[p] = min(low[p], low[v]); below[p] += below[v]
+                none[p] += none[v]                           # log chance that no peak out here is counted
                 if low[v] > disc[p] and 0 < below[v] < k:
-                    lost += pk[v]
+                    lost += pk[v] * (1 - math.exp(none[v])) * (1 - math.exp(every - none[v]))
     return lost
 
 
 @njit
-def detour(k, H, W, inv, dense):
-    """Mean network km / straight km over all pairs of peaks (hubs 0..k-1), and over pairs of the crowded ones.
+def detour(k, H, W, inv, odds):
+    """Mean network km / straight km over all pairs of peaks (hubs 0..k-1), plain and weighted by the odds of being counted.
     Exact shortest paths by elimination: take hubs out one by one, always the one with fewest neighbours, joining its
     neighbours to each other; then put them back in reverse, when each needs to look only at those neighbours."""
     ptr, to, km = W[3], W[4], W[5]
@@ -261,14 +275,13 @@ def detour(k, H, W, inv, dense):
         row[p] = 0.0
         for j in range(p):
             F[j, p] = row[j]
-    total = crowded = 0.0; m = 0
+    total = likely = m = 0.0
     for a in range(1, k):
         row = F[at[a]]
         for b in range(a):
             e = row[at[b]] * inv[a, b]; total += e
-            if dense[a] and dense[b]:
-                crowded += e; m += 1
-    return total / (k * (k - 1) / 2), crowded / max(1, m)
+            w = odds[a] * odds[b]; likely += w * e; m += w
+    return total / (k * (k - 1) / 2), likely / m
 
 
 @njit
@@ -470,9 +483,9 @@ def seed(s):
 
 
 @njit
-def cost(net, k, goal, price, thr, W, B, inv, dense, log, old, now):
+def cost(net, k, goal, price, thr, W, B, inv, odds, lone, log, old, now):
     """Km plus the price of missing (or credit for beating) the targets; inf once it is sure to pass thr.
-    old = [detour, crowded detour, stranded km] of the network before the change, now = the same after it.
+    old = [detour, likely detour, stranded km] of the network before the change, now = the same after it.
     price = [people below, people above, detour above, detour below, stranded]."""
     S = net[3]; W[0][net[5][0]:] = False
     short = goal[0] - S[1]
@@ -495,10 +508,10 @@ def cost(net, k, goal, price, thr, W, B, inv, dense, log, old, now):
     if same:
         now[:] = old
     else:
-        now[2] = stranded(k, H, W[:8], B)
+        now[2] = stranded(k, H, W[:8], B, lone)
         if c + price[4] * max(0.0, now[2] - goal[3] * S[0]) + hope > thr:
             return np.inf
-        now[0], now[1] = detour(k, H, W[:8], inv, dense)
+        now[0], now[1] = detour(k, H, W[:8], inv, odds)
     over = max(now[0] - goal[1], now[1] - goal[2])
     return c + price[4] * max(0.0, now[2] - goal[3] * S[0]) + (price[2] if over > 0 else price[3]) * over
 
@@ -510,7 +523,7 @@ def desk():
     W = (np.zeros(CAP, np.bool_), np.empty(CAP, i), np.empty(CAP, i), np.empty(CAP + 1, i), np.empty(CAP * MD, i),
          np.empty(CAP * MD), np.empty(CAP, i), np.empty(CAP, i), np.zeros(CAP, np.bool_))
     B = (np.empty(CAP, i), np.empty(CAP, i), np.empty(CAP, i), np.empty(CAP, i), np.empty(CAP, i), np.empty(CAP, i),
-         np.empty(CAP))
+         np.empty(CAP), np.empty(CAP))
     return W, B, np.zeros((4000, 3), i), np.zeros((4000, 2))
 
 
@@ -521,7 +534,7 @@ def missed(goal, S, now):
 
 
 @njit
-def anneal(net, geo, best, k, goal, worth, f0, f1, steps, inv, dense, mix, warm):
+def anneal(net, geo, best, k, goal, worth, f0, f1, steps, inv, odds, lone, mix, warm):
     """Cool from progress f0 to f1 (0..1). best = (xy, deg, adj, [missed, km]). worth = running prices per unit of
     people share and of detour."""
     xy, deg, adj, S, cnt, hi = net
@@ -530,7 +543,7 @@ def anneal(net, geo, best, k, goal, worth, f0, f1, steps, inv, dense, mix, warm)
     hard = 1.0 + 4.0 * f0 * f0; soft = max(0.0, 1.0 - f0 / .8)
     price[0] = worth[0] * hard; price[1] = worth[0] * soft
     price[2] = worth[1] * hard; price[3] = worth[1] * soft; price[4] = 1.5 * hard
-    cur = cost(net, k, goal, price, np.inf, W, B, inv, dense, log, old, now)
+    cur = cost(net, k, goal, price, np.inf, W, B, inv, odds, lone, log, old, now)
     old[:] = now; W[8][:] = W[0]
     near = det = 0.0; took = 0
     for s in range(steps):
@@ -539,7 +552,7 @@ def anneal(net, geo, best, k, goal, worth, f0, f1, steps, inv, dense, mix, warm)
         log[0, 0] = 0
         if propose(net, geo, log, pos, k, (1 - f) ** 2, mix):
             thr = cur - T * math.log(1.0 - np.random.random())
-            c = cost(net, k, goal, price, thr, W, B, inv, dense, log, old, now)
+            c = cost(net, k, goal, price, thr, W, B, inv, odds, lone, log, old, now)
         else:
             c = np.inf
         if c == np.inf or c > thr:
@@ -621,13 +634,13 @@ def recount(net, geo):
 
 
 @njit
-def polish(net, geo, k, goal, inv, dense, rounds):
+def polish(net, geo, k, goal, inv, odds, lone, rounds):
     """No more chance: try every removal, shortcut and small shift in turn, and keep what saves track within the
     targets. The network must already meet them."""
     xy, deg, adj, S, cnt, hi = net
     W, B, log, pos = desk()
     old, now = np.zeros(3), np.zeros(3); price = np.array([1e6, 0.0, 1e6, 0.0, 1e6])
-    cur = cost(net, k, goal, price, np.inf, W, B, inv, dense, log, old, now)
+    cur = cost(net, k, goal, price, np.inf, W, B, inv, odds, lone, log, old, now)
     old[:] = now; W[8][:] = W[0]
     for r in range(rounds):
         before = cur
@@ -673,7 +686,7 @@ def polish(net, geo, k, goal, inv, dense, rounds):
                     j = t - (tries - 32); far = (.3, .08, .02, .005)[j // 8]; w = (j % 8) * math.pi / 4
                     move(net, geo, log, pos, u, xy[u, 0] + far * math.cos(w), xy[u, 1] + far * math.sin(w))
                 thr = cur - 1e-7
-                c = cost(net, k, goal, price, thr, W, B, inv, dense, log, old, now)
+                c = cost(net, k, goal, price, thr, W, B, inv, odds, lone, log, old, now)
                 if c == np.inf or c > thr:
                     undo(net, geo, log, pos)
                 else:
@@ -718,8 +731,7 @@ def grow(args):
     b = (X[:, 0] + 31).astype(np.int64) * G + (X[:, 1] + 31).astype(np.int64)
     geo = (X[:, :2].copy(), X[:, 2] / X[:, 2].sum(), np.searchsorted(np.sort(b), np.arange(G * G + 1)).astype(np.int64),
            np.argsort(b, kind="stable").astype(np.int64))
-    crowd = np.array([X[q, 2].sum() for q in cKDTree(X[:, :2]).query_ball_point(F, 2.0)])
-    dense = np.zeros(k, np.bool_); dense[np.argsort(-crowd, kind="stable")[:CORE]] = True
+    odds = counted(people, peaks); lone = np.log(1 - odds)
     gap = np.hypot(F[:, None, 0] - F[None, :, 0], F[:, None, 1] - F[None, :, 1]); np.fill_diagonal(gap, 1.0); inv = 1 / gap
     xy = np.zeros((CAP, 2)); xy[:len(N)] = N
     net = (xy, np.zeros(CAP, np.int64), np.zeros((CAP, MD), np.int64), np.zeros(2), np.zeros(len(X), np.int64),
@@ -731,7 +743,7 @@ def grow(args):
     seed(s); f = opt["from"]                                        # a second round starts part-way down the cooling
     for c in range(n):
         weld(net, geo, k); recount(net, geo)
-        took = anneal(net, geo, best, k, goal, worth, f + (1 - f) * c / n, f + (1 - f) * (c + 1) / n, CHUNK, inv, dense, mix,
+        took = anneal(net, geo, best, k, goal, worth, f + (1 - f) * c / n, f + (1 - f) * (c + 1) / n, CHUNK, inv, odds, lone, mix,
                       opt["warm"])
         if opt["trace"] and c % (n // 15) == 0:
             print(c, round(time.process_time(), 1), net[3].round(4), worth.round(0), took, best[3].round(3), int(net[5][0]), flush=True)
@@ -742,7 +754,7 @@ def grow(args):
     if opt["trace"]:
         print("polish", round(time.process_time(), 1), flush=True)
     if best[3][0] <= 1e-9:
-        polish(net, geo, k, goal, inv, dense, 40)
+        polish(net, geo, k, goal, inv, odds, lone, 40)
     links = [(u, int(v)) for u in range(CAP) for v in net[2][u, :net[1][u]] if u < v]
     return float(best[3][0]), float(net[3][0]), xy.tolist(), links, raw
 
@@ -750,7 +762,7 @@ def grow(args):
 def main():
     t0 = time.time()
     city = json.load(open(sys.argv[1])); k = len(city["peaks"])
-    goal = (near_target(city["people"]), DETOUR, CORE_DETOUR, cut_target(city["people"]))
+    goal = targets(city["people"])
     jobs = [(city["people"], city["peaks"], s, goal) for s in SEEDS]
     try:
         import multiprocessing as mp
