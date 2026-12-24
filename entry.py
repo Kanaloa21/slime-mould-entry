@@ -1,8 +1,9 @@
-"""Shortest railway that still passes 3 fixed targets.  python entry.py city.json network.json
+"""Shortest railway that still passes 3 targets set from the population map.  python entry.py city.json network.json
 
 Simulated annealing directly on the network: nodes slide, tracks appear, vanish, rewire and merge. The cost is
 km of track plus a price for falling short of the targets (people near, detour, cut off), measured over ALL peaks.
-Two independent seeds run on 2 processors and the shorter valid network wins. Work is counted in steps, never in
+The targets are set so that a real railway is beaten as often as is worth the track, judged on 47 cities on 6 continents.
+Six independent seeds run on 2 processors and the shortest valid network wins. Work is counted in steps, never in
 seconds, so the same city always gives the same answer.
 """
 import json, math, sys, time
@@ -13,12 +14,11 @@ from scipy.spatial import Delaunay, cKDTree
 from scipy.spatial.distance import cdist
 
 # Targets. The real railway is unknown at run time, so these must beat a good real railway with a margin.
-DETOUR, CORE_DETOUR = 1.35, 1.37  # over all peaks, and over the CORE most crowded ones
+DETOUR, CORE_DETOUR = 1.385, 1.40  # over all peaks, and over the CORE most crowded ones
 CORE = 25
-CUT = 0.0                        # share of track where one break strands a peak: none at all
 REACH = 0.997                    # km; safe under the scorer's 1.0 (0.05 km sampling -> 0.9973 <= 1.0)
-SEEDS = (1, 2)
-CHUNKS, CHUNK = 150, 20_000      # annealing steps = CHUNKS * CHUNK
+SEEDS = (1, 2, 3, 4, 5, 6)       # shared out over 2 processors
+CHUNKS, CHUNK = 130, 20_000      # annealing steps = CHUNKS * CHUNK, for every seed
 T0, T1 = 1.0, 0.02               # temperature, km
 CAP, MD, HALF, G = 1200, 8, 30.0, 62
 # how often each kind of change is tried, see propose()
@@ -27,11 +27,17 @@ MIX = np.array([.34, .08, .08, .08, .05, .07, .03, .07, .05, .05, .03, .03, .04]
 
 def near_target(people):
     """Share of people to bring within reach of track. Dense cities have the railways that are hardest to beat, so aim
-    higher the more people live in crowded neighbourhoods (over 6,000 per square km within 2 km of home). Fitted across
-    36 diverse world cities for high generalization safety without over-building in sprawling cities."""
+    higher the more people live in crowded neighbourhoods (over 6,000 per square km within 2 km of home)."""
     X = np.array(people, float); P = X[:, :2]
     around = np.array([X[q, 2].sum() for q in cKDTree(P).query_ball_point(P, 2.0)]) / (4 * math.pi)
-    return min(0.825, 0.56 + 0.42 * float(X[around >= 6000, 2].sum() / X[:, 2].sum()))
+    return min(0.825, 0.565 + 0.41 * float(X[around >= 6000, 2].sum() / X[:, 2].sum()))
+
+
+def cut_target(people):
+    """Share of track where one break may strand a peak. The railways of bigger cities are better meshed, so those get
+    next to nothing: about 3% at 3 million people, 1% at 6 million, 0.1% at 11 million."""
+    millions = sum(p[2] for p in people) / 1e6
+    return max(0.0, min(0.25, 0.13 - 0.112 * (math.log(millions) - 1.573))) ** 2
 
 
 @njit
@@ -705,9 +711,10 @@ def start(X, F, near):
 
 def grow(args):
     people, peaks, s, goal, *tune = args
-    opt = {"chunks": CHUNKS, "mix": MIX, "warm": T0, "trace": False, **(tune[0] if tune else {})}
+    opt = {"chunks": CHUNKS, "mix": MIX, "warm": T0, "from": 0.0, "init": None, "trace": False, **(tune[0] if tune else {})}
     X, F = np.array(people, float), np.array(peaks, float); k = len(F)
-    N, E = start(X, F, goal[0])
+    N, E = opt["init"] or start(X, F, goal[0])                      # a finished network to improve, or a first sketch
+    N = np.array(N, float)
     b = (X[:, 0] + 31).astype(np.int64) * G + (X[:, 1] + 31).astype(np.int64)
     geo = (X[:, :2].copy(), X[:, 2] / X[:, 2].sum(), np.searchsorted(np.sort(b), np.arange(G * G + 1)).astype(np.int64),
            np.argsort(b, kind="stable").astype(np.int64))
@@ -721,10 +728,11 @@ def grow(args):
         link(net, geo, a, c)
     best = (xy.copy(), net[1].copy(), net[2].copy(), np.array([np.inf, np.inf]))
     goal = np.array(goal, float); worth = np.array([1500.0, 300.0]); mix = opt["mix"] / opt["mix"].sum(); n = opt["chunks"]
-    seed(s)
+    seed(s); f = opt["from"]                                        # a second round starts part-way down the cooling
     for c in range(n):
         weld(net, geo, k); recount(net, geo)
-        took = anneal(net, geo, best, k, goal, worth, c / n, (c + 1) / n, CHUNK, inv, dense, mix, opt["warm"])
+        took = anneal(net, geo, best, k, goal, worth, f + (1 - f) * c / n, f + (1 - f) * (c + 1) / n, CHUNK, inv, dense, mix,
+                      opt["warm"])
         if opt["trace"] and c % (n // 15) == 0:
             print(c, round(time.process_time(), 1), net[3].round(4), worth.round(0), took, best[3].round(3), int(net[5][0]), flush=True)
     for x, y in zip(net[:3], best[:3]):
@@ -742,16 +750,16 @@ def grow(args):
 def main():
     t0 = time.time()
     city = json.load(open(sys.argv[1])); k = len(city["peaks"])
-    goal = (near_target(city["people"]), DETOUR, CORE_DETOUR, CUT)
+    goal = (near_target(city["people"]), DETOUR, CORE_DETOUR, cut_target(city["people"]))
     jobs = [(city["people"], city["peaks"], s, goal) for s in SEEDS]
     try:
         import multiprocessing as mp
         from concurrent.futures import ProcessPoolExecutor
-        with ProcessPoolExecutor(len(jobs), mp_context=mp.get_context("spawn")) as pool:
+        with ProcessPoolExecutor(2, mp_context=mp.get_context("spawn")) as pool:
             runs = list(pool.map(grow, jobs))
     except (OSError, ImportError, RuntimeError) as e:               # no second process allowed here: one after the other
         print("single process:", repr(e), file=sys.stderr)
-        runs = [grow(j) for j in jobs]
+        runs = [grow(j) for j in jobs[:2]]                          # 2 seeds, to stay well inside the time limit
     miss, length, nodes, links, _ = min(runs, key=lambda r: r[:2])
     used = list(range(k)) + sorted({u for l in links for u in l if u >= k})
     new = {u: i for i, u in enumerate(used)}
